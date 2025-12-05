@@ -1,10 +1,9 @@
 import 'dart:ffi' as ffi;
 import 'dart:io' as io;
+import 'dart:typed_data' as typed_data;
 
 import 'package:analyzer/dart/constant/value.dart';
-// TODO(Carapacik): remove this after analyzer 9.0.0 released
-// ignore_for_file: deprecated_member_use
-import 'package:analyzer/dart/element/element2.dart';
+import 'package:analyzer/dart/element/element.dart';
 import 'package:analyzer/dart/element/nullability_suffix.dart';
 import 'package:analyzer/dart/element/type.dart';
 import 'package:build/build.dart';
@@ -20,12 +19,21 @@ const _analyzerIgnores =
     '// ignore_for_file: unnecessary_brace_in_string_interps,no_leading_underscores_for_local_identifiers,unused_element,unnecessary_string_interpolations,unused_element_parameter,avoid_unused_constructor_parameters,unreachable_from_main';
 
 /// Factory for the Retrofit code generator used by build_runner.
-Builder generatorFactoryBuilder(BuilderOptions options) => SharedPartBuilder(
-  [RetrofitGenerator(RetrofitOptions.fromOptions(options))],
-  'retrofit',
-  formatOutput: (code, version) =>
-      '// dart format off\n\n${DartFormatter(languageVersion: version).format(code)}\n// dart format on\n',
-);
+Builder generatorFactoryBuilder(BuilderOptions options) {
+  final retrofitOptions = RetrofitOptions.fromOptions(options);
+  return SharedPartBuilder(
+    [RetrofitGenerator(retrofitOptions)],
+    'retrofit',
+    formatOutput: (code, version) {
+      final formattedCode = DartFormatter(languageVersion: version).format(code);
+      // Only add format suppressing comments if format_output is true (default)
+      if (retrofitOptions.formatOutput ?? true) {
+        return '// dart format off\n\n$formattedCode\n// dart format on\n';
+      }
+      return formattedCode;
+    },
+  );
+}
 
 /// Global configuration options for the Retrofit generator.
 class RetrofitOptions {
@@ -34,6 +42,7 @@ class RetrofitOptions {
     this.emptyRequestBody,
     this.className,
     this.useResult,
+    this.formatOutput,
   });
 
   RetrofitOptions.fromOptions([BuilderOptions? options])
@@ -45,12 +54,15 @@ class RetrofitOptions {
           'true',
       className = options?.config['class-name']?.toString(),
       useResult =
-          (options?.config['use_result']?.toString() ?? 'false') == 'true';
+          (options?.config['use_result']?.toString() ?? 'false') == 'true',
+      formatOutput =
+          (options?.config['format_output']?.toString() ?? 'true') == 'true';
 
   final bool? autoCastResponse;
   final bool? emptyRequestBody;
   final String? className;
   final bool? useResult;
+  final bool? formatOutput;
 }
 
 /// Main generator that processes @RestApi annotation and generates implementation code.
@@ -90,11 +102,11 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
   /// Processes classes annotated with @RestApi and generates implementation.
   @override
   String generateForAnnotatedElement(
-    Element2 element,
+    Element element,
     ConstantReader annotation,
     BuildStep buildStep,
   ) {
-    if (element is! ClassElement2) {
+    if (element is! ClassElement) {
       final name = element.displayName;
       throw InvalidGenerationSourceError(
         'Generator cannot target `$name`.',
@@ -105,10 +117,10 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
   }
 
   /// Generates the implementation class code as a string.
-  String _implementClass(ClassElement2 element, ConstantReader annotation) {
+  String _implementClass(ClassElement element, ConstantReader annotation) {
     // Reset hasCustomOptions for each class to avoid state leaking between classes
     hasCustomOptions = false;
-    final className = globalOptions.className ?? '_${element.name3}';
+    final className = globalOptions.className ?? '_${element.name}';
     final enumString = annotation.peek('parser')?.revive().accessor;
     final parser = retrofit.Parser.values.firstWhereOrNull(
       (e) => e.toString() == enumString,
@@ -137,14 +149,14 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
     );
     clientAnnotationConstantReader = annotation;
     final baseUrl = clientAnnotation.baseUrl;
-    final annotateClassConsts = element.constructors2.where(
+    final annotateClassConsts = element.constructors.where(
       (c) => !c.isFactory && !c.isDefaultConstructor,
     );
     final classBuilder = Class((c) {
       c
         ..name = className
         ..types.addAll(
-          element.typeParameters2.map((e) => e.name3).nonNulls.map(refer),
+          element.typeParameters.map((e) => e.name).nonNulls.map(refer),
         )
         ..fields.addAll([
           _buildDioField(),
@@ -205,7 +217,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
   /// Generates the constructor.
   Constructor _generateConstructor(
     String? url, {
-    ConstructorElement2? superClassConst,
+    ConstructorElement? superClassConst,
   }) => Constructor((c) {
     c.requiredParameters.add(
       Parameter(
@@ -230,9 +242,9 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
     ]);
     if (superClassConst != null) {
       var superConstName = 'super';
-      if (superClassConst.name3?.isNotEmpty ?? false) {
-        superConstName += '.${superClassConst.name3}';
-        c.name = superClassConst.name3;
+      if (superClassConst.name?.isNotEmpty ?? false) {
+        superConstName += '.${superClassConst.name}';
+        c.name = superClassConst.name;
       }
       final constParams = superClassConst.formalParameters;
       for (final element in constParams) {
@@ -240,8 +252,8 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
           c.requiredParameters.add(
             Parameter((p) {
               p.type = refer(_displayString(element.type));
-              if (element.name3 != null) {
-                p.name = element.name3!;
+              if (element.name != null) {
+                p.name = element.name!;
               }
             }),
           );
@@ -251,15 +263,15 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
               p
                 ..named = element.isNamed
                 ..type = refer(_displayString(element.type));
-              if (element.name3 != null) {
-                p.name = element.name3!;
+              if (element.name != null) {
+                p.name = element.name!;
               }
             }),
           );
         }
       }
       final paramList = constParams.map(
-        (e) => '${e.isNamed ? '${e.name3}: ' : ''}${e.name3}',
+        (e) => '${e.isNamed ? '${e.name}: ' : ''}${e.name}',
       );
       c.initializers.add(Code('$superConstName(${paramList.join(',')})'));
     }
@@ -294,7 +306,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
 
   /// retrieve CallAdapter from method annotation or class annotation
   /// Gets the CallAdapter annotation from method or class.
-  ConstantReader? getCallAdapterInterface(MethodElement2 m) {
+  ConstantReader? getCallAdapterInterface(MethodElement m) {
     final requestCallAdapterAnnotation = _typeChecker(
       retrofit.UseCallAdapter,
     ).firstAnnotationOf(m).toConstantReader();
@@ -349,11 +361,11 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
 
   // parse methods in the Api class
   /// Parses methods in the API class and generates implementations.
-  Iterable<Method> _parseMethods(ClassElement2 element) {
+  Iterable<Method> _parseMethods(ClassElement element) {
     final methods = <Method>[];
     final methodMembers = [
-      ...element.methods2,
-      ...element.mixins.expand((i) => i.methods2),
+      ...element.methods,
+      ...element.mixins.expand((i) => i.methods),
     ];
     for (final method in methodMembers) {
       final callAdapter = getCallAdapterInterface(method);
@@ -367,7 +379,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
         resultTypeInString,
       );
       final instantiatedCallAdapter = typeArg != null
-          ? (callAdapter?.typeValue as InterfaceType?)?.element3.instantiate(
+          ? (callAdapter?.typeValue as InterfaceType?)?.element.instantiate(
               typeArguments: [typeArg],
               nullabilitySuffix: NullabilitySuffix.none,
             )
@@ -390,7 +402,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
 
   /// Generates a method implementation wrapped by CallAdapter.
   Method _generateAdapterMethod(
-    MethodElement2 m,
+    MethodElement m,
     InterfaceType? callAdapter,
     String resultType,
   ) {
@@ -423,7 +435,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
       final args =
           '${positionalArgs.map((e) => '$e,').join()} ${namedArgs.map((e) => '$e,').join()}';
       methodBuilder.body = Code('''
-        return ${callAdapter?.element3.name3}<$resultType>().adapt(
+        return ${callAdapter?.element.name}<$resultType>().adapt(
           () => _${m.displayName}($args),
         );
       ''');
@@ -432,7 +444,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
 
   /// Generates method parameters.
   Iterable<Parameter> _generateParameters(
-    MethodElement2 m,
+    MethodElement m,
     bool Function(FormalParameterElement) filter, {
     bool optional = false,
   }) {
@@ -447,18 +459,18 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
               ..defaultTo = optional && it.defaultValueCode != null
                   ? Code(it.defaultValueCode!)
                   : null;
-            if (it.name3 != null) {
-              p.name = it.name3!;
+            if (it.name != null) {
+              p.name = it.name!;
             }
           }),
         );
   }
 
   /// Generates a type name with generic parameters.
-  String _generateTypeParameterizedName(TypeParameterizedElement2 element) =>
+  String _generateTypeParameterizedName(TypeParameterizedElement element) =>
       element.displayName +
-      (element.typeParameters2.isNotEmpty
-          ? '<${element.typeParameters2.join(',')}>'
+      (element.typeParameters.isNotEmpty
+          ? '<${element.typeParameters.join(',')}>'
           : '');
 
   final _methodsAnnotations = const {
@@ -528,6 +540,11 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
       return TypeChecker.typeNamed(type, inPackage: 'io', inSdk: true);
     }
 
+    final dartTypedDataTypes = {typed_data.Uint8List};
+    if (dartTypedDataTypes.contains(type)) {
+      return TypeChecker.typeNamed(type, inPackage: 'typed_data', inSdk: true);
+    }
+
     final dioTypes = {MultipartFile, ResponseType};
     if (dioTypes.contains(type)) {
       return TypeChecker.typeNamed(type, inPackage: 'dio');
@@ -548,6 +565,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
       retrofit.Queries,
       retrofit.Path,
       retrofit.Part,
+      retrofit.PartMap,
       retrofit.Field,
       retrofit.Header,
       retrofit.Headers,
@@ -580,7 +598,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
   }
 
   /// Gets the HTTP annotation on the method.
-  ConstantReader? _getMethodAnnotation(MethodElement2 method) {
+  ConstantReader? _getMethodAnnotation(MethodElement method) {
     for (final type in _methodsAnnotations) {
       final annotation = _getMethodAnnotationByType(method, type);
       if (annotation != null) {
@@ -591,7 +609,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
   }
 
   /// Gets the annotation of the specified type on the method.
-  ConstantReader? _getMethodAnnotationByType(MethodElement2 method, Type type) {
+  ConstantReader? _getMethodAnnotationByType(MethodElement method, Type type) {
     final annotation = _typeChecker(
       type,
     ).firstAnnotationOf(method, throwOnUnresolved: false);
@@ -602,17 +620,17 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
   }
 
   /// Gets the cache annotation on the method.
-  ConstantReader? _getCacheAnnotation(MethodElement2 method) =>
+  ConstantReader? _getCacheAnnotation(MethodElement method) =>
       _getMethodAnnotationByType(method, retrofit.CacheControl);
 
   /// Gets the Content-Type annotation on the method.
-  ConstantReader? _getContentTypeAnnotation(MethodElement2 method) {
+  ConstantReader? _getContentTypeAnnotation(MethodElement method) {
     final multipart = _getMultipartAnnotation(method);
     final formUrlEncoded = _getFormUrlEncodedAnnotation(method);
 
     if (multipart != null && formUrlEncoded != null) {
       throw InvalidGenerationSourceError(
-        'Two content-type annotation on one request ${method.name3}',
+        'Two content-type annotation on one request ${method.name}',
       );
     }
 
@@ -620,20 +638,20 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
   }
 
   /// Gets the MultiPart annotation on the method.
-  ConstantReader? _getMultipartAnnotation(MethodElement2 method) =>
+  ConstantReader? _getMultipartAnnotation(MethodElement method) =>
       _getMethodAnnotationByType(method, retrofit.MultiPart);
 
   /// Gets the FormUrlEncoded annotation on the method.
-  ConstantReader? _getFormUrlEncodedAnnotation(MethodElement2 method) =>
+  ConstantReader? _getFormUrlEncodedAnnotation(MethodElement method) =>
       _getMethodAnnotationByType(method, retrofit.FormUrlEncoded);
 
   /// Gets the ResponseType annotation on the method.
-  ConstantReader? _getResponseTypeAnnotation(MethodElement2 method) =>
+  ConstantReader? _getResponseTypeAnnotation(MethodElement method) =>
       _getMethodAnnotationByType(method, retrofit.DioResponseType);
 
   /// Gets all annotations of the specified type on the method.
   Iterable<ConstantReader> _getMethodAnnotations(
-    MethodElement2 method,
+    MethodElement method,
     Type type,
   ) => _typeChecker(
     type,
@@ -641,7 +659,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
 
   /// Gets the specified type annotation on method parameters.
   Map<FormalParameterElement, ConstantReader> _getAnnotations(
-    MethodElement2 m,
+    MethodElement m,
     Type type,
   ) {
     final annotation = <FormalParameterElement, ConstantReader>{};
@@ -656,7 +674,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
 
   /// Gets the specified type annotation on a single method parameter.
   ({FormalParameterElement element, ConstantReader reader})? _getAnnotation(
-    MethodElement2 m,
+    MethodElement m,
     Type type,
   ) {
     for (final p in m.formalParameters) {
@@ -713,21 +731,21 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
   /// Configures method metadata.
   void _configureMethodMetadata(
     MethodBuilder mm,
-    MethodElement2 m,
+    MethodElement m,
     String returnType,
     bool hasCallAdapter,
   ) {
     mm
       ..returns = refer(returnType)
       ..name = hasCallAdapter ? '_${m.displayName}' : m.displayName
-      ..types.addAll(m.typeParameters2.map((e) => e.name3).nonNulls.map(refer))
+      ..types.addAll(m.typeParameters.map((e) => e.name).nonNulls.map(refer))
       ..modifier = _isReturnTypeFuture(returnType)
           ? MethodModifier.async
           : MethodModifier.asyncStar;
   }
 
   /// Adds method parameters.
-  void _addParameters(MethodBuilder mm, MethodElement2 m) {
+  void _addParameters(MethodBuilder mm, MethodElement m) {
     mm.requiredParameters.addAll(
       _generateParameters(m, (it) => it.isRequiredPositional),
     );
@@ -759,7 +777,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
 
   // generate the method that makes the http request
   /// Generates the API call method implementation.
-  Method? _generateApiCallMethod(MethodElement2 m, InterfaceType? callAdapter) {
+  Method? _generateApiCallMethod(MethodElement m, InterfaceType? callAdapter) {
     final hasCallAdapter = callAdapter != null;
 
     if (hasCallAdapter) {
@@ -787,7 +805,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
 
   /// Generates the private API call method implementation (with CallAdapter).
   Method? _generatePrivateApiCallMethod(
-    MethodElement2 m,
+    MethodElement m,
     InterfaceType? callAdapter,
   ) {
     final callAdapterOriginalReturnType =
@@ -812,14 +830,14 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
   }
 
   /// Generates the request path expression.
-  Expression _generatePath(MethodElement2 m, ConstantReader method) {
+  Expression _generatePath(MethodElement m, ConstantReader method) {
     final paths = _getAnnotations(m, retrofit.Path);
     var definePath = method.peek('path')?.stringValue;
     paths.forEach((k, v) {
       final value = v.peek('value')?.stringValue ?? k.displayName;
       definePath = definePath?.replaceAll(
         '{$value}',
-        "\${${k.displayName}${k.type.element3?.kind == ElementKind.ENUM
+        "\${${k.displayName}${k.type.element?.kind == ElementKind.ENUM
             ? _hasToJson(k.type)
                   ? '.toJson()'
                   : ''
@@ -834,7 +852,7 @@ class RetrofitGenerator extends GeneratorForAnnotation<retrofit.RestApi> {
 
   /// Generates the HTTP request code block.
   Code _generateRequest(
-    MethodElement2 m,
+    MethodElement m,
     ConstantReader httpMethod,
     InterfaceType? callAdapter,
   ) {
@@ -1003,7 +1021,34 @@ $returnAsyncWrapper httpResponse;
       }
     } else {
       final innerReturnType = _getResponseInnerType(returnType);
-      if (_isExactly(List, returnType) || _isExactly(BuiltList, returnType)) {
+      if (_isUint8List(returnType)) {
+        // Handle Uint8List return type (typically used with ResponseType.bytes)
+        // Dio returns Uint8List directly when ResponseType.bytes is used,
+        // so we can avoid wasteful casting
+        blocks.add(
+          declareFinal(_resultVar)
+              .assign(
+                refer(
+                  'await $_dioVar.fetch<${_displayString(returnType)}>',
+                ).call([options]),
+              )
+              .statement,
+        );
+
+        _wrapInTryCatch(
+          blocks,
+          options,
+          returnType,
+          refer(_valueVar)
+              .assign(
+                refer(
+                  '$_resultVar.data',
+                ).asNoNullIf(returnNullable: returnType.isNullable),
+              )
+              .statement,
+        );
+      } else if (_isExactly(List, returnType) ||
+          _isExactly(BuiltList, returnType)) {
         if (_isBasicType(innerReturnType)) {
           blocks.add(
             declareFinal(_resultVar)
@@ -1088,6 +1133,10 @@ $returnAsyncWrapper httpResponse;
                 mapperCode = refer(
                   '(dynamic i) => JsonMapper.fromMap<${_displayString(innerReturnType)}>(i as $castType)!',
                 );
+              case retrofit.Parser.DartMappable:
+                mapperCode = refer(
+                  '(dynamic i) => ${_displayString(innerReturnType)}Mapper.fromMap(i as $castType)',
+                );
               case retrofit.Parser.FlutterCompute:
                 throw Exception('Unreachable code');
             }
@@ -1135,20 +1184,28 @@ $returnAsyncWrapper httpResponse;
             var future = false;
             switch (clientAnnotation.parser) {
               case retrofit.Parser.MapSerializable:
+                final hasGenericArgs = _hasGenericArguments(type);
+                final fromMapCall = hasGenericArgs
+                    ? '${_displayString(type)}.fromMap(i as Map<String, dynamic>, ${_getInnerJsonSerializableMapperFn(type!)})'
+                    : '${_displayString(type)}.fromMap(i as Map<String, dynamic>)';
                 mapperCode = refer('''
 (k, dynamic v) =>
     MapEntry(
       k, (v as List)
-        .map((i) => ${_displayString(type)}.fromMap(i as Map<String, dynamic>))
+        .map((i) => $fromMapCall)
         .toList()
     )
 ''');
               case retrofit.Parser.JsonSerializable:
+                final hasGenericArgs = _hasGenericArguments(type);
+                final fromJsonCall = hasGenericArgs
+                    ? '${_displayString(type)}.fromJson(i as Map<String, dynamic>, ${_getInnerJsonSerializableMapperFn(type!)})'
+                    : '${_displayString(type)}.fromJson(i as Map<String, dynamic>)';
                 mapperCode = refer('''
 (k, dynamic v) =>
     MapEntry(
       k, (v as List)
-        .map((i) => ${_displayString(type)}.fromJson(i as Map<String, dynamic>))
+        .map((i) => $fromJsonCall)
         .toList()
     )
 ''');
@@ -1158,6 +1215,15 @@ $returnAsyncWrapper httpResponse;
     MapEntry(
       k, (v as List)
         .map((i) => JsonMapper.fromMap<${_displayString(type)}>(i as Map<String, dynamic>)!)
+        .toList()
+    )
+''');
+              case retrofit.Parser.DartMappable:
+                mapperCode = refer('''
+(k, dynamic v) =>
+    MapEntry(
+      k, (v as List)
+        .map((i) => ${_displayString(type)}Mapper.fromMap(i as Map<String, dynamic>))
         .toList()
     )
 ''');
@@ -1210,17 +1276,29 @@ You should create a new class to encapsulate the response.
             var future = false;
             switch (clientAnnotation.parser) {
               case retrofit.Parser.MapSerializable:
+                final hasGenericArgs = _hasGenericArguments(secondType);
+                final fromMapCall = hasGenericArgs
+                    ? '${_displayString(secondType)}.fromMap(v as Map<String, dynamic>, ${_getInnerJsonSerializableMapperFn(secondType)})'
+                    : '${_displayString(secondType)}.fromMap(v as Map<String, dynamic>)';
                 mapperCode = refer(
-                  '(k, dynamic v) => MapEntry(k, ${_displayString(secondType)}.fromMap(v as Map<String, dynamic>))',
+                  '(k, dynamic v) => MapEntry(k, $fromMapCall)',
                 );
               case retrofit.Parser.JsonSerializable:
+                final hasGenericArgs = _hasGenericArguments(secondType);
+                final fromJsonCall = hasGenericArgs
+                    ? '${_displayString(secondType)}.fromJson(v as Map<String, dynamic>, ${_getInnerJsonSerializableMapperFn(secondType)})'
+                    : '${_displayString(secondType)}.fromJson(v as Map<String, dynamic>)';
                 mapperCode = refer(
-                  '(k, dynamic v) => MapEntry(k, ${_displayString(secondType)}.fromJson(v as Map<String, dynamic>))',
+                  '(k, dynamic v) => MapEntry(k, $fromJsonCall)',
                 );
 
               case retrofit.Parser.DartJsonMapper:
                 mapperCode = refer(
                   '(k, dynamic v) => MapEntry(k, JsonMapper.fromMap<${_displayString(secondType)}>(v as Map<String, dynamic>)!)',
+                );
+              case retrofit.Parser.DartMappable:
+                mapperCode = refer(
+                  '(k, dynamic v) => MapEntry(k, ${_displayString(secondType)}Mapper.fromMap(v as Map<String, dynamic>))',
                 );
               case retrofit.Parser.FlutterCompute:
                 log.warning('''
@@ -1282,8 +1360,12 @@ You should create a new class to encapsulate the response.
                           name: 'cast',
                         )
                         .call([], {}, [
-                          refer(_displayString(firstType)),
-                          refer(_displayString(secondType)),
+                          refer(
+                            _displayString(firstType, withNullability: true),
+                          ),
+                          refer(
+                            _displayString(secondType, withNullability: true),
+                          ),
                         ]),
                   )
                   .statement,
@@ -1324,6 +1406,27 @@ You should create a new class to encapsulate the response.
               ).assign(refer('await $_dioVar.fetch').call([options])).statement,
             )
             ..add(const Code('final $_valueVar = $_resultVar.data;'));
+        } else if (returnType is TypeParameterType) {
+          // Handle bare type parameters like Future<T> get<T>()
+          // Since we don't know the concrete type at code generation time,
+          // we cast the data to the type parameter
+          log.warning(
+            'Using a bare type parameter (${_displayString(returnType, withNullability: true)}) as return type. '
+            'The response data will be cast to ${_displayString(returnType, withNullability: true)} without deserialization. '
+            'For complex types, consider using a wrapper class with @JsonSerializable(genericArgumentFactories: true). '
+            'See https://github.com/trevorwang/retrofit.dart/blob/master/example/lib/api_result.dart for an example.',
+          );
+          blocks
+            ..add(
+              declareFinal(
+                _resultVar,
+              ).assign(refer('await $_dioVar.fetch').call([options])).statement,
+            )
+            ..add(
+              Code(
+                'final $_valueVar = $_resultVar.data as ${_displayString(returnType, withNullability: true)};',
+              ),
+            );
         } else if (_isSuperOf(protobuf.GeneratedMessage, returnType)) {
           blocks
             ..add(
@@ -1339,9 +1442,13 @@ You should create a new class to encapsulate the response.
               ),
             );
         } else {
+          final fromJsonParamType = _getFromJsonParameterType(returnType);
+          final baseFetchType =
+              fromJsonParamType ??
+              (_isEnum(returnType) ? 'String' : 'Map<String, dynamic>');
           final fetchType = returnType.isNullable
-              ? 'Map<String, dynamic>?'
-              : 'Map<String, dynamic>';
+              ? '$baseFetchType?'
+              : baseFetchType;
           blocks.add(
             declareFinal(_resultVar)
                 .assign(
@@ -1398,6 +1505,10 @@ You should create a new class to encapsulate the response.
               mapperCode = refer(
                 'JsonMapper.fromMap<${_displayString(returnType)}>($_resultVar.data!)!',
               );
+            case retrofit.Parser.DartMappable:
+              mapperCode = refer(
+                '${_displayString(returnType)}Mapper.fromMap($_resultVar.data!)',
+              );
             case retrofit.Parser.FlutterCompute:
               mapperCode = refer(
                 'await compute(deserialize${_displayString(returnType).replaceFirst('<', '').replaceFirst('>', '')}, $_resultVar.data!)',
@@ -1433,11 +1544,22 @@ $returnAsyncWrapper httpResponse;
     return Block.of(blocks);
   }
 
+  /// Checks if a type has generic arguments and requires generic argument factories.
+  bool _hasGenericArguments(DartType? type) {
+    if (type == null) {
+      return false;
+    }
+    final typeArgs = type is ParameterizedType
+        ? type.typeArguments
+        : <DartType>[];
+    return typeArgs.isNotEmpty && isGenericArgumentFactories(type);
+  }
+
   /// Checks if the type requires generic argument factories.
   bool isGenericArgumentFactories(DartType? dartType) {
-    final metaData = dartType?.element3?.firstFragment is ClassFragment
-        ? (dartType!.element3!.firstFragment as ClassFragment)
-              .metadata2
+    final metaData = dartType?.element?.firstFragment is ClassFragment
+        ? (dartType!.element!.firstFragment as ClassFragment)
+              .metadata
               .annotations
         : null;
     if (metaData == null || dartType == null) {
@@ -1468,22 +1590,22 @@ $returnAsyncWrapper httpResponse;
     if (dartType == null) {
       return false;
     }
-    final element = dartType.element3;
-    if (element is! InterfaceElement2) {
+    final element = dartType.element;
+    if (element is! InterfaceElement) {
       return false;
     }
 
-    final typeParameters = element.typeParameters2;
+    final typeParameters = element.typeParameters;
     if (typeParameters.isEmpty) {
       return false;
     }
 
-    final constructors = element.constructors2;
+    final constructors = element.constructors;
     if (constructors.isEmpty) {
       return false;
     }
     final fromJson = constructors.firstWhereOrNull(
-      (constructor) => constructor.name3 == 'fromJson',
+      (constructor) => constructor.name == 'fromJson',
     );
 
     if (fromJson == null || fromJson.formalParameters.length == 1) {
@@ -1644,7 +1766,7 @@ $returnAsyncWrapper httpResponse;
 
   /// Parses the request Options.
   Expression _parseOptions(
-    MethodElement2 m,
+    MethodElement m,
     Map<String, Expression> namedArguments,
     List<Code> blocks,
     Map<String, Expression> extraOptions,
@@ -1661,7 +1783,9 @@ $returnAsyncWrapper httpResponse;
       final sendProgress = args.remove(_onSendProgress);
       final receiveProgress = args.remove(_onReceiveProgress);
 
-      final type = refer(_displayString(_getResponseType(m.returnType)));
+      final type = refer(
+        _displayString(_getResponseType(m.returnType), withNullability: true),
+      );
 
       final composeArguments = <String, Expression>{
         _queryParamsVar: queryParams,
@@ -1862,14 +1986,40 @@ if (T != dynamic &&
 
   /// Checks if the type is an enum.
   bool _isEnum(DartType? dartType) {
-    if (dartType == null || dartType.element3 == null) {
+    if (dartType == null || dartType.element == null) {
       return false;
     }
-    return dartType.element3 is EnumElement2;
+    return dartType.element is EnumElement;
+  }
+
+  /// Checks if the type is an extension type.
+  bool _isExtensionType(DartType? dartType) {
+    if (dartType is! InterfaceType) {
+      return false;
+    }
+    final element = dartType.element;
+    return element is ExtensionTypeElement;
+  }
+
+  /// Gets the representation type (underlying type) of an extension type.
+  /// Returns null if the type is not an extension type.
+  DartType? _getExtensionTypeRepresentation(DartType? dartType) {
+    if (dartType is! InterfaceType) {
+      return null;
+    }
+
+    if (dartType.element case final ExtensionTypeElement element) {
+      return element.representation.type;
+    }
+
+    return null;
   }
 
   /// Checks if the type is MultipartFile.
   bool _isMultipartFile(DartType? t) => _isAssignable(MultipartFile, t);
+
+  /// Checks if the type is Uint8List.
+  bool _isUint8List(DartType? t) => _isExactly(typed_data.Uint8List, t);
 
   /// Checks if the type is DateTime.
   bool _isDateTime(DartType? t) => _isExactly(DateTime, t);
@@ -1885,7 +2035,26 @@ if (T != dynamic &&
     if (dartType is! InterfaceType) {
       return false;
     }
-    return dartType.element3.getNamedConstructor2('fromJson') != null;
+    return dartType.element.getNamedConstructor('fromJson') != null;
+  }
+
+  /// Gets the parameter type of fromJson constructor.
+  /// Returns the type of the first parameter of fromJson, or null if not found.
+  String? _getFromJsonParameterType(DartType? dartType) {
+    if (dartType is! InterfaceType) {
+      return null;
+    }
+    final fromJsonConstructor = dartType.element.getNamedConstructor(
+      'fromJson',
+    );
+    if (fromJsonConstructor == null) {
+      return null;
+    }
+    final parameters = fromJsonConstructor.formalParameters;
+    if (parameters.isEmpty) {
+      return null;
+    }
+    return _displayString(parameters.first.type);
   }
 
   /// Checks if the type has a toJson method.
@@ -1893,7 +2062,13 @@ if (T != dynamic &&
     if (dartType is! InterfaceType) {
       return false;
     }
-    return dartType.element3.getMethod2('toJson') != null;
+    // Use lookUpMethod to check the class hierarchy including mixins
+    // This is important for Freezed-generated classes where toJson is in a mixin
+    return dartType.element.lookUpMethod(
+          name: 'toJson',
+          library: dartType.element.library,
+        ) !=
+        null;
   }
 
   /// Gets the expression for serializing an enum value in FormData as a string.
@@ -1914,7 +2089,7 @@ if (T != dynamic &&
 
   /// Generates the query parameters code block.
   void _generateQueries(
-    MethodElement2 m,
+    MethodElement m,
     List<Code> blocks,
     String queryParamsVar,
   ) {
@@ -1922,7 +2097,49 @@ if (T != dynamic &&
     final queryParameters = queries.map((p, r) {
       final key = r.peek('value')?.stringValue ?? p.displayName;
       final Expression value;
-      if (_isBasicType(p.type) ||
+
+      // Handle extension types
+      if (_isExtensionType(p.type)) {
+        final hasToJson = _hasToJson(p.type);
+        if (hasToJson) {
+          // Extension type with toJson method - use toJson
+          value = p.type.nullabilitySuffix == NullabilitySuffix.question
+              ? refer(p.displayName).nullSafeProperty('toJson').call([])
+              : refer(p.displayName).property('toJson').call([]);
+        } else {
+          // Extension type without toJson - use the underlying representation type
+          final representationType = _getExtensionTypeRepresentation(p.type);
+          if (representationType != null &&
+              (_isBasicType(representationType) ||
+                  representationType.isDartCoreList ||
+                  representationType.isDartCoreMap)) {
+            // If the representation type is basic, use the value directly
+            value = refer(p.displayName);
+          } else {
+            // Otherwise, follow the normal serialization logic for the representation type
+            switch (clientAnnotation.parser) {
+              case retrofit.Parser.JsonSerializable:
+                value = p.type.nullabilitySuffix == NullabilitySuffix.question
+                    ? refer(p.displayName).nullSafeProperty('toJson').call([])
+                    : refer(p.displayName).property('toJson').call([]);
+              case retrofit.Parser.MapSerializable:
+                value = p.type.nullabilitySuffix == NullabilitySuffix.question
+                    ? refer(p.displayName).nullSafeProperty('toMap').call([])
+                    : refer(p.displayName).property('toMap').call([]);
+              case retrofit.Parser.DartJsonMapper:
+                value = refer(p.displayName);
+              case retrofit.Parser.DartMappable:
+                value = p.type.nullabilitySuffix == NullabilitySuffix.question
+                    ? refer(p.displayName).nullSafeProperty('toMap').call([])
+                    : refer(p.displayName).property('toMap').call([]);
+              case retrofit.Parser.FlutterCompute:
+                value = refer(
+                  'await compute(serialize${_displayString(p.type)}, ${p.displayName})',
+                );
+            }
+          }
+        }
+      } else if (_isBasicType(p.type) ||
           p.type.isDartCoreList ||
           p.type.isDartCoreMap) {
         value = refer(p.displayName);
@@ -1952,6 +2169,10 @@ if (T != dynamic &&
                 : refer(p.displayName).property('toMap').call([]);
           case retrofit.Parser.DartJsonMapper:
             value = refer(p.displayName);
+          case retrofit.Parser.DartMappable:
+            value = p.type.nullabilitySuffix == NullabilitySuffix.question
+                ? refer(p.displayName).nullSafeProperty('toMap').call([])
+                : refer(p.displayName).property('toMap').call([]);
           case retrofit.Parser.FlutterCompute:
             value = refer(
               'await compute(serialize${_displayString(p.type)}, ${p.displayName})',
@@ -1973,7 +2194,51 @@ if (T != dynamic &&
       final type = p.type;
       final displayName = p.displayName;
       final Expression value;
-      if (_isBasicType(type) || type.isDartCoreList || type.isDartCoreMap) {
+
+      // Handle extension types
+      if (_isExtensionType(type)) {
+        final hasToJson = _hasToJson(type);
+        if (hasToJson) {
+          // Extension type with toJson method - use toJson
+          value = type.nullabilitySuffix == NullabilitySuffix.question
+              ? refer(displayName).nullSafeProperty('toJson').call([])
+              : refer(displayName).property('toJson').call([]);
+        } else {
+          // Extension type without toJson - use the underlying representation type
+          final representationType = _getExtensionTypeRepresentation(type);
+          if (representationType != null &&
+              (_isBasicType(representationType) ||
+                  representationType.isDartCoreList ||
+                  representationType.isDartCoreMap)) {
+            // If the representation type is basic, use the value directly
+            value = refer(displayName);
+          } else {
+            // Otherwise, follow the normal serialization logic
+            switch (clientAnnotation.parser) {
+              case retrofit.Parser.JsonSerializable:
+                value = type.nullabilitySuffix == NullabilitySuffix.question
+                    ? refer(displayName).nullSafeProperty('toJson').call([])
+                    : refer(displayName).property('toJson').call([]);
+              case retrofit.Parser.MapSerializable:
+                value = type.nullabilitySuffix == NullabilitySuffix.question
+                    ? refer(displayName).nullSafeProperty('toMap').call([])
+                    : refer(displayName).property('toMap').call([]);
+              case retrofit.Parser.DartJsonMapper:
+                value = refer(displayName);
+              case retrofit.Parser.DartMappable:
+                value = type.nullabilitySuffix == NullabilitySuffix.question
+                    ? refer(displayName).nullSafeProperty('toMap').call([])
+                    : refer(displayName).property('toMap').call([]);
+              case retrofit.Parser.FlutterCompute:
+                value = refer(
+                  'await compute(serialize${_displayString(type)}, $displayName)',
+                );
+            }
+          }
+        }
+      } else if (_isBasicType(type) ||
+          type.isDartCoreList ||
+          type.isDartCoreMap) {
         value = refer(displayName);
       } else if (_isSuperOf(protobuf.ProtobufEnum, type)) {
         value = type.nullabilitySuffix == NullabilitySuffix.question
@@ -1991,6 +2256,10 @@ if (T != dynamic &&
                 : refer(displayName).property('toMap').call([]);
           case retrofit.Parser.DartJsonMapper:
             value = refer(displayName);
+          case retrofit.Parser.DartMappable:
+            value = p.type.nullabilitySuffix == NullabilitySuffix.question
+                ? refer(displayName).nullSafeProperty('toMap').call([])
+                : refer(displayName).property('toMap').call([]);
           case retrofit.Parser.FlutterCompute:
             value = refer(
               'await compute(serialize${_displayString(p.type)}, ${p.displayName})',
@@ -2027,7 +2296,7 @@ if (T != dynamic &&
   void _generateRequestBody(
     List<Code> blocks,
     String dataVar,
-    MethodElement2 m,
+    MethodElement m,
   ) {
     final noBody = _getMethodAnnotationByType(m, retrofit.NoBody);
     if (noBody != null) {
@@ -2076,21 +2345,27 @@ if (T != dynamic &&
       final nullToAbsent =
           annotation!.reader.peek('nullToAbsent')?.boolValue ?? false;
       if (_isAssignable(Map, bodyName.type)) {
-        blocks
-          ..add(
-            declareFinal(dataVar)
-                .assign(
-                  literalMap(bodyExtras, refer('String'), refer('dynamic')),
-                )
-                .statement,
-          )
-          ..add(
-            refer('$dataVar.addAll').call([
+        blocks.add(
+          declareFinal(dataVar)
+              .assign(literalMap(bodyExtras, refer('String'), refer('dynamic')))
+              .statement,
+        );
+        if (bodyName.type.nullabilitySuffix == NullabilitySuffix.question) {
+          blocks
+            ..add(Code('if (${bodyName.displayName} != null) {'))
+            ..add(
               refer(
-                "${bodyName.displayName}${m.type.nullabilitySuffix == NullabilitySuffix.question ? ' ?? <String, dynamic>{}' : ''}",
-              ),
-            ]).statement,
+                '$dataVar.addAll',
+              ).call([refer('${bodyName.displayName}!')]).statement,
+            )
+            ..add(const Code('}'));
+        } else {
+          blocks.add(
+            refer(
+              '$dataVar.addAll',
+            ).call([refer(bodyName.displayName)]).statement,
           );
+        }
         if (preventNullToAbsent == null && nullToAbsent) {
           blocks.add(Code('$dataVar.removeWhere((k, v) => v == null);'));
         }
@@ -2114,6 +2389,7 @@ if (T != dynamic &&
                   .statement,
             );
           case retrofit.Parser.MapSerializable:
+          case retrofit.Parser.DartMappable:
             blocks.add(
               declareFinal(dataVar)
                   .assign(
@@ -2156,10 +2432,10 @@ if (T != dynamic &&
             dataVar,
           ).assign(refer('${bodyName.displayName}.openRead()')).statement,
         );
-      } else if (bodyName.type.element3 is ClassElement2) {
-        final ele = bodyName.type.element3! as ClassElement2;
+      } else if (bodyName.type.element is ClassElement) {
+        final ele = bodyName.type.element! as ClassElement;
         if (clientAnnotation.parser == retrofit.Parser.MapSerializable) {
-          final toMap = ele.lookUpMethod2(name: 'toMap', library: ele.library2);
+          final toMap = ele.lookUpMethod(name: 'toMap', library: ele.library);
           if (toMap == null) {
             log.warning(
               '${_displayString(bodyName.type)} must provide a `toMap()` method which return a Map.\n'
@@ -2201,7 +2477,7 @@ if (T != dynamic &&
               ).assign(refer(bodyName.displayName)).statement,
             );
           } else if (_missingSerialize(
-            ele.enclosingElement2.firstFragment,
+            ele.enclosingElement.firstFragment,
             bodyName.type,
           )) {
             log.warning(
@@ -2259,6 +2535,24 @@ if (T != dynamic &&
                     ]).statement,
                   );
                 }
+              case retrofit.Parser.MapSerializable:
+              case retrofit.Parser.DartMappable:
+                if (bodyName.type.nullabilitySuffix !=
+                    NullabilitySuffix.question) {
+                  blocks.add(
+                    refer('$dataVar.addAll').call([
+                      refer('${bodyName.displayName}.toMap()'),
+                    ]).statement,
+                  );
+                } else {
+                  blocks.add(
+                    refer('$dataVar.addAll').call([
+                      refer(
+                        '${bodyName.displayName}?.toMap() ?? <String, dynamic>{}',
+                      ),
+                    ]).statement,
+                  );
+                }
               case retrofit.Parser.FlutterCompute:
                 if (bodyName.type.nullabilitySuffix !=
                     NullabilitySuffix.question) {
@@ -2278,9 +2572,6 @@ if (T != dynamic &&
                     ]).statement,
                   );
                 }
-              case retrofit.Parser.MapSerializable:
-                // Unreachable code
-                break;
             }
 
             if (preventNullToAbsent == null && nullToAbsent) {
@@ -2338,16 +2629,92 @@ if (T != dynamic &&
     final parts = _getAnnotations(m, retrofit.Part);
     if (parts.isNotEmpty) {
       if (parts.length == 1 && parts.keys.first.type.isDartCoreMap) {
-        blocks.add(
-          declareFinal(dataVar)
-              .assign(
-                refer('FormData').newInstanceNamed('fromMap', [
-                  CodeExpression(Code(parts.keys.first.displayName)),
-                ]),
-              )
-              .statement,
-        );
-        return;
+        final mapParam = parts.keys.first;
+        final mapValueType = _genericListOf(mapParam.type)?[1];
+
+        // Check if Map value type is File, MultipartFile, or List<int>
+        final isFileMap =
+            mapValueType != null && _isAssignable(io.File, mapValueType);
+        final isMultipartFileMap =
+            mapValueType != null && _isMultipartFile(mapValueType);
+        final isByteListMap =
+            mapValueType != null && _displayString(mapValueType) == 'List<int>';
+
+        if (isFileMap || isMultipartFileMap || isByteListMap) {
+          // Handle Map<String, File>, Map<String, MultipartFile>, or Map<String, List<int>>
+          blocks.add(
+            declareFinal(
+              dataVar,
+            ).assign(refer('FormData').newInstance([])).statement,
+          );
+
+          final nullableCheck =
+              mapParam.type.nullabilitySuffix == NullabilitySuffix.question;
+
+          if (nullableCheck) {
+            blocks.add(Code('if (${mapParam.displayName} != null) {'));
+          }
+
+          if (isFileMap) {
+            // Generate code for Map<String, File>
+            blocks.add(
+              Code('''
+    ${mapParam.displayName}.forEach((key, value) {
+      $dataVar.files.add(
+        MapEntry(
+          key,
+          MultipartFile.fromFileSync(
+            value.path,
+            filename: value.path.split(Platform.pathSeparator).last,
+          ),
+        ),
+      );
+    });
+'''),
+            );
+          } else if (isMultipartFileMap) {
+            // Generate code for Map<String, MultipartFile>
+            blocks.add(
+              Code('''
+    ${mapParam.displayName}.forEach((key, value) {
+      $dataVar.files.add(MapEntry(key, value));
+    });
+'''),
+            );
+          } else if (isByteListMap) {
+            // Generate code for Map<String, List<int>>
+            blocks.add(
+              Code('''
+    ${mapParam.displayName}.forEach((key, value) {
+      $dataVar.files.add(
+        MapEntry(
+          key,
+          MultipartFile.fromBytes(value),
+        ),
+      );
+    });
+'''),
+            );
+          }
+
+          if (nullableCheck) {
+            blocks.add(const Code('}'));
+          }
+
+          return;
+        } else {
+          // Default behavior for Map<String, dynamic> - use FormData.fromMap
+          blocks.add(
+            declareFinal(dataVar)
+                .assign(
+                  refer('FormData').newInstanceNamed('fromMap', [
+                    CodeExpression(Code(mapParam.displayName)),
+                  ]),
+                )
+                .statement,
+          );
+          return;
+        }
       }
 
       blocks.add(
@@ -2355,6 +2722,10 @@ if (T != dynamic &&
           dataVar,
         ).assign(refer('FormData').newInstance([])).statement,
       );
+
+      // Get PartMap parameter if it exists
+      final partMapAnnotation = _getAnnotation(m, retrofit.PartMap);
+      final partMapParam = partMapAnnotation?.element;
 
       parts.forEach((p, r) {
         final fieldName =
@@ -2366,51 +2737,132 @@ if (T != dynamic &&
 
         if (isFileField) {
           final fileNameValue = r.peek('fileName')?.stringValue;
-          final fileName = fileNameValue != null
-              ? literalString(fileNameValue)
-              : refer(
-                  p.displayName,
-                ).property('path.split(Platform.pathSeparator).last');
 
-          final uploadFileInfo = refer('$MultipartFile.fromFileSync').call(
-            [refer(p.displayName).property('path')],
-            {
-              'filename': fileName,
-              if (contentType != null)
-                'contentType': refer(
-                  'DioMediaType',
-                  'package:dio/dio.dart',
-                ).property('parse').call([literal(contentType)]),
-            },
-          );
+          // Build the code for creating MultipartFile with runtime metadata support
+          if (partMapParam != null) {
+            // Generate variables for runtime values
+            final fileNameVar = '_${fieldName}_fileName';
+            final contentTypeVar = '_${fieldName}_contentType';
 
-          final optionalFile =
-              m.formalParameters
-                  .firstWhereOrNull((pp) => pp.displayName == p.displayName)
-                  ?.isOptional ??
-              false;
+            // Generate code to extract runtime fileName
+            if (fileNameValue != null) {
+              blocks.add(
+                Code(
+                  "final $fileNameVar = (${partMapParam.displayName}?['${fieldName}_fileName'] as String?) ?? ${literalString(fileNameValue)};",
+                ),
+              );
+            } else {
+              blocks.add(
+                Code(
+                  "final $fileNameVar = (${partMapParam.displayName}?['${fieldName}_fileName'] as String?) ?? ${p.displayName}.path.split(Platform.pathSeparator).last;",
+                ),
+              );
+            }
 
-          final returnCode = refer(dataVar)
-              .property('files')
-              .property('add')
-              .call([
-                refer(
-                  'MapEntry',
-                ).newInstance([literal(fieldName), uploadFileInfo]),
-              ])
-              .statement;
-          // Add null check if parameter is nullable OR optional
-          if (p.type.isNullable || optionalFile) {
-            final condition = refer(p.displayName).notEqualTo(literalNull).code;
-            blocks.addAll([
-              const Code('if('),
-              condition,
-              const Code(') {'),
-              returnCode,
-              const Code('}'),
-            ]);
+            // Generate code to extract runtime contentType
+            if (contentType != null) {
+              blocks.add(
+                Code(
+                  "final $contentTypeVar = (${partMapParam.displayName}?['${fieldName}_contentType'] as String?) != null ? DioMediaType.parse(${partMapParam.displayName}!['${fieldName}_contentType'] as String) : DioMediaType.parse(${literal(contentType)});",
+                ),
+              );
+            } else {
+              blocks.add(
+                Code(
+                  "final DioMediaType? $contentTypeVar = (${partMapParam.displayName}?['${fieldName}_contentType'] as String?) != null ? DioMediaType.parse(${partMapParam.displayName}!['${fieldName}_contentType'] as String) : null;",
+                ),
+              );
+            }
+
+            // Build MultipartFile with runtime values
+            final uploadFileInfo = refer('$MultipartFile.fromFileSync').call(
+              [refer(p.displayName).property('path')],
+              {
+                'filename': refer(fileNameVar),
+                'contentType': refer(contentTypeVar),
+              },
+            );
+
+            final optionalFile =
+                m.formalParameters
+                    .firstWhereOrNull((pp) => pp.displayName == p.displayName)
+                    ?.isOptional ??
+                false;
+
+            final returnCode = refer(dataVar)
+                .property('files')
+                .property('add')
+                .call([
+                  refer(
+                    'MapEntry',
+                  ).newInstance([literal(fieldName), uploadFileInfo]),
+                ])
+                .statement;
+
+            if (p.type.isNullable || optionalFile) {
+              final condition = refer(
+                p.displayName,
+              ).notEqualTo(literalNull).code;
+              blocks.addAll([
+                const Code('if('),
+                condition,
+                const Code(') {'),
+                returnCode,
+                const Code('}'),
+              ]);
+            } else {
+              blocks.add(returnCode);
+            }
           } else {
-            blocks.add(returnCode);
+            // No PartMap - use original static approach
+            final fileName = fileNameValue != null
+                ? literalString(fileNameValue)
+                : refer(
+                    p.displayName,
+                  ).property('path.split(Platform.pathSeparator).last');
+
+            final uploadFileInfo = refer('$MultipartFile.fromFileSync').call(
+              [refer(p.displayName).property('path')],
+              {
+                'filename': fileName,
+                if (contentType != null)
+                  'contentType': refer(
+                    'DioMediaType',
+                    'package:dio/dio.dart',
+                  ).property('parse').call([literal(contentType)]),
+              },
+            );
+
+            final optionalFile =
+                m.formalParameters
+                    .firstWhereOrNull((pp) => pp.displayName == p.displayName)
+                    ?.isOptional ??
+                false;
+
+            final returnCode = refer(dataVar)
+                .property('files')
+                .property('add')
+                .call([
+                  refer(
+                    'MapEntry',
+                  ).newInstance([literal(fieldName), uploadFileInfo]),
+                ])
+                .statement;
+
+            if (p.type.isNullable || optionalFile) {
+              final condition = refer(
+                p.displayName,
+              ).notEqualTo(literalNull).code;
+              blocks.addAll([
+                const Code('if('),
+                condition,
+                const Code(') {'),
+                returnCode,
+                const Code('}'),
+              ]);
+            } else {
+              blocks.add(returnCode);
+            }
           }
         } else if (_isMultipartFile(p.type)) {
           if (p.type.isNullable) {
@@ -2420,7 +2872,7 @@ if (T != dynamic &&
             refer(dataVar).property('files').property('add').call([
               refer(
                 'MapEntry',
-              ).newInstance([literal(fieldName), refer(fieldName)]),
+              ).newInstance([literal(fieldName), refer(p.displayName)]),
             ]).statement,
           );
           if (p.type.isNullable) {
@@ -2433,12 +2885,75 @@ if (T != dynamic &&
                   ?.isOptional ??
               false;
           final fileName = r.peek('fileName')?.stringValue;
-          final conType = contentType == null
-              ? ''
-              : 'contentType: DioMediaType.parse(${literal(contentType)}),';
-          final returnCode =
-              refer(dataVar).property('files').property('add').call([
-                refer('''
+
+          if (partMapParam != null) {
+            // Support runtime metadata for List<int>
+            final fileNameVar = '_${fieldName}_fileName';
+            final contentTypeVar = '_${fieldName}_contentType';
+
+            // Generate code to extract runtime fileName
+            if (fileName != null) {
+              blocks.add(
+                Code(
+                  "final $fileNameVar = (${partMapParam.displayName}?['${fieldName}_fileName'] as String?) ?? ${literal(fileName)};",
+                ),
+              );
+            } else {
+              blocks.add(
+                Code(
+                  "final $fileNameVar = ${partMapParam.displayName}?['${fieldName}_fileName'] as String?;",
+                ),
+              );
+            }
+
+            // Generate code to extract runtime contentType
+            if (contentType != null) {
+              blocks.add(
+                Code(
+                  "final $contentTypeVar = (${partMapParam.displayName}?['${fieldName}_contentType'] as String?) != null ? DioMediaType.parse(${partMapParam.displayName}!['${fieldName}_contentType'] as String) : DioMediaType.parse(${literal(contentType)});",
+                ),
+              );
+            } else {
+              blocks.add(
+                Code(
+                  "final DioMediaType? $contentTypeVar = (${partMapParam.displayName}?['${fieldName}_contentType'] as String?) != null ? DioMediaType.parse(${partMapParam.displayName}!['${fieldName}_contentType'] as String) : null;",
+                ),
+              );
+            }
+
+            final returnCode =
+                refer(dataVar).property('files').property('add').call([
+                  refer('''
+MapEntry(
+'$fieldName',
+MultipartFile.fromBytes(${p.displayName},
+filename: $fileNameVar,
+contentType: $contentTypeVar,
+))
+'''),
+                ]).statement;
+            if (optionalFile) {
+              final condition = refer(
+                p.displayName,
+              ).notEqualTo(literalNull).code;
+              blocks.addAll([
+                const Code('if('),
+                condition,
+                const Code(') {'),
+                returnCode,
+                const Code('}'),
+              ]);
+            } else {
+              blocks.add(returnCode);
+            }
+          } else {
+            // No PartMap - use original static approach
+            final conType = contentType == null
+                ? ''
+                : 'contentType: DioMediaType.parse(${literal(contentType)}),';
+            final returnCode =
+                refer(dataVar).property('files').property('add').call([
+                  refer('''
 MapEntry(
 '$fieldName',
 MultipartFile.fromBytes(${p.displayName},
@@ -2447,30 +2962,81 @@ filename:${literal(fileName)},
     $conType
     ))
 '''),
-              ]).statement;
-          if (optionalFile) {
-            final condition = refer(p.displayName).notEqualTo(literalNull).code;
-            blocks.addAll([
-              const Code('if('),
-              condition,
-              const Code(') {'),
-              returnCode,
-              const Code('}'),
-            ]);
-          } else {
-            blocks.add(returnCode);
+                ]).statement;
+            if (optionalFile) {
+              final condition = refer(
+                p.displayName,
+              ).notEqualTo(literalNull).code;
+              blocks.addAll([
+                const Code('if('),
+                condition,
+                const Code(') {'),
+                returnCode,
+                const Code('}'),
+              ]);
+            } else {
+              blocks.add(returnCode);
+            }
           }
         } else if (_isExactly(List, p.type) || _isExactly(BuiltList, p.type)) {
           final innerType = _genericOf(p.type);
 
           if (_displayString(innerType) == 'List<int>') {
             final fileName = r.peek('fileName')?.stringValue;
-            final conType = contentType == null
-                ? ''
-                : 'contentType: DioMediaType.parse(${literal(contentType)}),';
-            blocks.add(
-              refer(dataVar).property('files').property('addAll').call([
-                refer('''
+
+            if (partMapParam != null) {
+              // Support runtime metadata for List<List<int>>
+              final fileNameVar = '_${fieldName}_fileName';
+              final contentTypeVar = '_${fieldName}_contentType';
+
+              if (fileName != null) {
+                blocks.add(
+                  Code(
+                    "final $fileNameVar = (${partMapParam.displayName}?['${fieldName}_fileName'] as String?) ?? ${literal(fileName)};",
+                  ),
+                );
+              } else {
+                blocks.add(
+                  Code(
+                    "final $fileNameVar = ${partMapParam.displayName}?['${fieldName}_fileName'] as String?;",
+                  ),
+                );
+              }
+
+              if (contentType != null) {
+                blocks.add(
+                  Code(
+                    "final $contentTypeVar = (${partMapParam.displayName}?['${fieldName}_contentType'] as String?) != null ? DioMediaType.parse(${partMapParam.displayName}!['${fieldName}_contentType'] as String) : DioMediaType.parse(${literal(contentType)});",
+                  ),
+                );
+              } else {
+                blocks.add(
+                  Code(
+                    "final DioMediaType? $contentTypeVar = (${partMapParam.displayName}?['${fieldName}_contentType'] as String?) != null ? DioMediaType.parse(${partMapParam.displayName}!['${fieldName}_contentType'] as String) : null;",
+                  ),
+                );
+              }
+
+              blocks.add(
+                refer(dataVar).property('files').property('addAll').call([
+                  refer('''
+${p.displayName}.map((i) => MapEntry(
+'$fieldName',
+MultipartFile.fromBytes(i,
+    filename: $fileNameVar,
+    contentType: $contentTypeVar,
+    )))
+'''),
+                ]).statement,
+              );
+            } else {
+              // No PartMap - use original static approach
+              final conType = contentType == null
+                  ? ''
+                  : 'contentType: DioMediaType.parse(${literal(contentType)}),';
+              blocks.add(
+                refer(dataVar).property('files').property('addAll').call([
+                  refer('''
 ${p.displayName}.map((i) => MapEntry(
 '$fieldName',
 MultipartFile.fromBytes(i,
@@ -2478,8 +3044,9 @@ MultipartFile.fromBytes(i,
     $conType
     )))
 '''),
-              ]).statement,
-            );
+                ]).statement,
+              );
+            }
           } else if (_isBasicType(innerType) ||
               ((innerType != null) &&
                   (_isEnum(innerType) ||
@@ -2510,15 +3077,53 @@ ${p.displayName}$nullableInfix.forEach((i){
 ''').statement,
             );
           } else if (innerType != null && _isAssignable(io.File, innerType)) {
-            final conType = contentType == null
-                ? ''
-                : 'contentType: DioMediaType.parse(${literal(contentType)}),';
-            if (p.type.isNullable) {
-              blocks.add(Code('if (${p.displayName} != null) {'));
-            }
-            blocks.add(
-              refer(dataVar).property('files').property('addAll').call([
-                refer('''
+            if (partMapParam != null) {
+              // Support runtime metadata for List<File>
+              final contentTypeVar = '_${fieldName}_contentType';
+
+              if (contentType != null) {
+                blocks.add(
+                  Code(
+                    "final $contentTypeVar = (${partMapParam.displayName}?['${fieldName}_contentType'] as String?) != null ? DioMediaType.parse(${partMapParam.displayName}!['${fieldName}_contentType'] as String) : DioMediaType.parse(${literal(contentType)});",
+                  ),
+                );
+              } else {
+                blocks.add(
+                  Code(
+                    "final DioMediaType? $contentTypeVar = (${partMapParam.displayName}?['${fieldName}_contentType'] as String?) != null ? DioMediaType.parse(${partMapParam.displayName}!['${fieldName}_contentType'] as String) : null;",
+                  ),
+                );
+              }
+
+              if (p.type.isNullable) {
+                blocks.add(Code('if (${p.displayName} != null) {'));
+              }
+              blocks.add(
+                refer(dataVar).property('files').property('addAll').call([
+                  refer('''
+${p.displayName}.map((i) => MapEntry(
+'$fieldName',
+MultipartFile.fromFileSync(i.path,
+    filename: i.path.split(Platform.pathSeparator).last,
+    contentType: $contentTypeVar,
+    )))
+'''),
+                ]).statement,
+              );
+              if (p.type.isNullable) {
+                blocks.add(const Code('}'));
+              }
+            } else {
+              // No PartMap - use original static approach
+              final conType = contentType == null
+                  ? ''
+                  : 'contentType: DioMediaType.parse(${literal(contentType)}),';
+              if (p.type.isNullable) {
+                blocks.add(Code('if (${p.displayName} != null) {'));
+              }
+              blocks.add(
+                refer(dataVar).property('files').property('addAll').call([
+                  refer('''
 ${p.displayName}.map((i) => MapEntry(
 '$fieldName',
 MultipartFile.fromFileSync(i.path,
@@ -2526,10 +3131,11 @@ MultipartFile.fromFileSync(i.path,
     $conType
     )))
 '''),
-              ]).statement,
-            );
-            if (p.type.isNullable) {
-              blocks.add(const Code('}'));
+                ]).statement,
+              );
+              if (p.type.isNullable) {
+                blocks.add(const Code('}'));
+              }
             }
           } else if (innerType != null && _isMultipartFile(innerType)) {
             if (p.type.isNullable) {
@@ -2547,8 +3153,8 @@ MultipartFile.fromFileSync(i.path,
             if (p.type.isNullable) {
               blocks.add(const Code('}'));
             }
-          } else if (innerType?.element3 is ClassElement2) {
-            final ele = innerType!.element3! as ClassElement2;
+          } else if (innerType?.element is ClassElement) {
+            final ele = innerType!.element! as ClassElement;
             if (_missingToJson(ele)) {
               if (_isDateTime(p.type)) {
                 final expr = [
@@ -2605,8 +3211,8 @@ MultipartFile.fromFileSync(i.path,
               ]),
             ]).statement,
           );
-        } else if (p.type.element3 is ClassElement2) {
-          final ele = p.type.element3! as ClassElement2;
+        } else if (p.type.element is ClassElement) {
+          final ele = p.type.element! as ClassElement;
           if (_missingToJson(ele)) {
             if (_isDateTime(p.type)) {
               final expr = [
@@ -2622,49 +3228,129 @@ MultipartFile.fromFileSync(i.path,
               throw Exception('toJson() method have to add to ${p.type}');
             }
           } else {
-            if (contentType != null) {
-              final uploadFileInfo = refer('$MultipartFile.fromString').call(
-                [
-                  refer(
-                    "jsonEncode(${p.displayName}${p.type.nullabilitySuffix == NullabilitySuffix.question ? ' ?? <String, dynamic>{}' : ''})",
-                  ),
-                ],
-                {
-                  'contentType': refer(
-                    'DioMediaType',
-                    'package:dio/dio.dart',
-                  ).property('parse').call([literal(contentType)]),
-                },
-              );
+            if (contentType != null || partMapParam != null) {
+              if (partMapParam != null) {
+                // Support runtime metadata for class types with contentType
+                final contentTypeVar = '_${fieldName}_contentType';
 
-              final optionalFile =
-                  m.formalParameters
-                      .firstWhereOrNull((pp) => pp.displayName == p.displayName)
-                      ?.isOptional ??
-                  false;
+                if (contentType != null) {
+                  blocks.add(
+                    Code(
+                      "final $contentTypeVar = (${partMapParam.displayName}?['${fieldName}_contentType'] as String?) != null ? DioMediaType.parse(${partMapParam.displayName}!['${fieldName}_contentType'] as String) : DioMediaType.parse(${literal(contentType)});",
+                    ),
+                  );
+                } else {
+                  blocks.add(
+                    Code(
+                      "final DioMediaType? $contentTypeVar = (${partMapParam.displayName}?['${fieldName}_contentType'] as String?) != null ? DioMediaType.parse(${partMapParam.displayName}!['${fieldName}_contentType'] as String) : null;",
+                    ),
+                  );
+                }
 
-              final returnCode = refer(dataVar)
-                  .property('files')
-                  .property('add')
-                  .call([
+                blocks.add(Code('if ($contentTypeVar != null) {'));
+
+                final uploadFileInfo = refer('$MultipartFile.fromString').call(
+                  [
                     refer(
-                      'MapEntry',
-                    ).newInstance([literal(fieldName), uploadFileInfo]),
-                  ])
-                  .statement;
-              if (optionalFile) {
-                final condition = refer(
-                  p.displayName,
-                ).notEqualTo(literalNull).code;
-                blocks.addAll([
-                  const Code('if('),
-                  condition,
-                  const Code(') {'),
-                  returnCode,
-                  const Code('}'),
-                ]);
+                      "jsonEncode(${p.displayName}${p.type.nullabilitySuffix == NullabilitySuffix.question ? ' ?? <String, dynamic>{}' : ''})",
+                    ),
+                  ],
+                  {'contentType': refer(contentTypeVar)},
+                );
+
+                final optionalFile =
+                    m.formalParameters
+                        .firstWhereOrNull(
+                          (pp) => pp.displayName == p.displayName,
+                        )
+                        ?.isOptional ??
+                    false;
+
+                final returnCode = refer(dataVar)
+                    .property('files')
+                    .property('add')
+                    .call([
+                      refer(
+                        'MapEntry',
+                      ).newInstance([literal(fieldName), uploadFileInfo]),
+                    ])
+                    .statement;
+
+                if (optionalFile) {
+                  final condition = refer(
+                    p.displayName,
+                  ).notEqualTo(literalNull).code;
+                  blocks.addAll([
+                    const Code('if('),
+                    condition,
+                    const Code(') {'),
+                    returnCode,
+                    const Code('}'),
+                  ]);
+                } else {
+                  blocks.add(returnCode);
+                }
+
+                blocks
+                  ..add(const Code('} else {'))
+                  ..add(
+                    refer(dataVar).property('fields').property('add').call([
+                      refer('MapEntry').newInstance([
+                        literal(fieldName),
+                        refer(
+                          'jsonEncode(${p.displayName}${p.type.nullabilitySuffix == NullabilitySuffix.question ? ' ?? <String, dynamic>{}' : ''})',
+                        ),
+                      ]),
+                    ]).statement,
+                  )
+                  ..add(const Code('}'));
               } else {
-                blocks.add(returnCode);
+                // No PartMap - use original static approach
+                final uploadFileInfo = refer('$MultipartFile.fromString').call(
+                  [
+                    refer(
+                      "jsonEncode(${p.displayName}${p.type.nullabilitySuffix == NullabilitySuffix.question ? ' ?? <String, dynamic>{}' : ''})",
+                    ),
+                  ],
+                  {
+                    'contentType': refer(
+                      'DioMediaType',
+                      'package:dio/dio.dart',
+                    ).property('parse').call([literal(contentType)]),
+                  },
+                );
+
+                final optionalFile =
+                    m.formalParameters
+                        .firstWhereOrNull(
+                          (pp) => pp.displayName == p.displayName,
+                        )
+                        ?.isOptional ??
+                    false;
+
+                final returnCode = refer(dataVar)
+                    .property('files')
+                    .property('add')
+                    .call([
+                      refer(
+                        'MapEntry',
+                      ).newInstance([literal(fieldName), uploadFileInfo]),
+                    ])
+                    .statement;
+                if (optionalFile) {
+                  final condition = refer(
+                    p.displayName,
+                  ).notEqualTo(literalNull).code;
+                  blocks.addAll([
+                    const Code('if('),
+                    condition,
+                    const Code(') {'),
+                    returnCode,
+                    const Code('}'),
+                  ]);
+                } else {
+                  blocks.add(returnCode);
+                }
               }
             } else {
               blocks.add(
@@ -2710,7 +3396,7 @@ MultipartFile.fromFileSync(i.path,
   }
 
   /// Generates the request headers.
-  Map<String, Expression> _generateHeaders(MethodElement2 m) {
+  Map<String, Expression> _generateHeaders(MethodElement m) {
     // Start with global headers from @RestApi annotation
     final headers = <String, Expression>{};
     final globalHeaders = clientAnnotation.headers;
@@ -2775,7 +3461,7 @@ MultipartFile.fromFileSync(i.path,
   }
 
   /// Generates cache-related request headers.
-  Map<String, Expression> _generateCache(MethodElement2 m) {
+  Map<String, Expression> _generateCache(MethodElement m) {
     final cache = _getCacheAnnotation(m);
     final result = <String, Expression>{};
     if (cache != null && cache.toString() != '') {
@@ -2833,7 +3519,7 @@ MultipartFile.fromFileSync(i.path,
       return value?.stringValue;
     }
     if (value?.objectValue.isEnum ?? false) {
-      return value?.objectValue.variable2?.displayName;
+      return value?.objectValue.variable?.displayName;
     }
     if (value?.isList ?? false) {
       return value?.listValue
@@ -2858,9 +3544,9 @@ MultipartFile.fromFileSync(i.path,
       final fields = <String, Object?>{};
       final type = value!.objectValue.type;
       if (type is InterfaceType) {
-        for (final field in type.element3.fields2) {
+        for (final field in type.element.fields) {
           if (!field.isStatic) {
-            final name = field.name3;
+            final name = field.name;
             if (name == null) {
               continue;
             }
@@ -2875,15 +3561,15 @@ MultipartFile.fromFileSync(i.path,
   }
 
   /// Gets the TypedExtras annotation on the method.
-  Map<String, Object> _getMapFromTypedExtras(MethodElement2 m) {
+  Map<String, Object> _getMapFromTypedExtras(MethodElement m) {
     final annotations = _getMethodAnnotations(m, retrofit.TypedExtras);
     final allTypedExtras = <String, Object>{};
 
     for (final annotation in annotations) {
-      final fields = annotation.objectValue.type?.element3?.children2
-          .whereType<FieldElement2>();
-      for (final field in (fields ?? <FieldElement2>[])) {
-        final name = field.name3;
+      final fields = annotation.objectValue.type?.element?.children
+          .whereType<FieldElement>();
+      for (final field in (fields ?? <FieldElement>[])) {
+        final name = field.name;
         if (name == null) {
           continue;
         }
@@ -2934,7 +3620,7 @@ MultipartFile.fromFileSync(i.path,
 
   /// Generates code block for Extra annotation.
   void _generateExtra(
-    MethodElement2 m,
+    MethodElement m,
     List<Code> blocks,
     String localExtraVar,
   ) {
@@ -3002,6 +3688,10 @@ MultipartFile.fromFileSync(i.path,
                 : refer(displayName).property('toMap').call([]);
           case retrofit.Parser.DartJsonMapper:
             value = refer(displayName);
+          case retrofit.Parser.DartMappable:
+            value = p.type.nullabilitySuffix == NullabilitySuffix.question
+                ? refer(displayName).nullSafeProperty('toMap').call([])
+                : refer(displayName).property('toMap').call([]);
           case retrofit.Parser.FlutterCompute:
             value = refer(
               'await compute(serialize${_displayString(p.type)}, ${p.displayName})',
@@ -3022,19 +3712,16 @@ MultipartFile.fromFileSync(i.path,
   }
 
   /// Checks if the class is missing a toJson method.
-  bool _missingToJson(ClassElement2 ele) {
+  bool _missingToJson(ClassElement ele) {
     switch (clientAnnotation.parser) {
       case retrofit.Parser.JsonSerializable:
       case retrofit.Parser.DartJsonMapper:
-        final toJson = ele.lookUpMethod2(name: 'toJson', library: ele.library2);
-        if (toJson != null) {
-          return false;
-        }
-        // Check if the method exists in the interface type (includes mixins)
+        // Use lookUpMethod to check the class hierarchy including mixins
         // This is important for Freezed-generated classes where toJson is in a mixin
-        final method = ele.getMethod2('toJson');
-        return method == null;
+        final toJson = ele.lookUpMethod(name: 'toJson', library: ele.library);
+        return toJson == null;
       case retrofit.Parser.MapSerializable:
+      case retrofit.Parser.DartMappable:
       case retrofit.Parser.FlutterCompute:
         return false;
     }
@@ -3046,11 +3733,12 @@ MultipartFile.fromFileSync(i.path,
       case retrofit.Parser.JsonSerializable:
       case retrofit.Parser.DartJsonMapper:
       case retrofit.Parser.MapSerializable:
+      case retrofit.Parser.DartMappable:
         return false;
       case retrofit.Parser.FlutterCompute:
-        return !ele.functions2.any(
+        return !ele.functions.any(
           (element) =>
-              element.name2 == 'serialize${_displayString(type)}' &&
+              element.name == 'serialize${_displayString(type)}' &&
               element.formalParameters.length == 1 &&
               _displayString(element.formalParameters[0].element.type) ==
                   _displayString(type),
@@ -3074,7 +3762,9 @@ MultipartFile.fromFileSync(i.path,
       const Code('try {'),
       child,
       const Code('} on Object catch (e, s) {'),
-      const Code('$_errorLoggerVar?.logError(e, s, $_optionsVar);'),
+      const Code(
+        '$_errorLoggerVar?.logError(e, s, $_optionsVar, response: $_resultVar);',
+      ),
       const Code('rethrow;'),
       const Code('}'),
     ]);
@@ -3232,7 +3922,7 @@ extension _DartTypeX on DartType {
 }
 
 extension _DartObjectX on DartObject? {
-  bool get isEnum => this?.type?.element3?.kind.name == 'ENUM';
+  bool get isEnum => this?.type?.element?.kind.name == 'ENUM';
 
   ConstantReader? toConstantReader() {
     if (this == null) {
