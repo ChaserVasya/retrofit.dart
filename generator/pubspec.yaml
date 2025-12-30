@@ -21,7 +21,10 @@ dependencies:
   dio: ^5.8.0
   protobuf: ^5.0.0
   retrofit:
-    path: ../retrofit
+    git:
+      url: https://github.com/ChaserVasya/retrofit.dart
+      path: retrofit
+      ref: fork-v3
   source_gen: '>=3.1.0 <5.0.0'
 
 dev_dependencies:
